@@ -19,6 +19,7 @@ use commands::doc::cmd_doc;
 use commands::fix::cmd_fix;
 use commands::fmt::cmd_fmt;
 use commands::init::cmd_init;
+use commands::inspect::cmd_inspect;
 use commands::parse::cmd_parse;
 use commands::repl::cmd_repl;
 use commands::run::cmd_run;
@@ -99,6 +100,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..], std_root.as_deref()),
         "verify" => cmd_verify(&args[1..], std_root.as_deref()),
         "audit" => cmd_audit(&args[1..], std_root.as_deref()),
+        "inspect" => cmd_inspect(&args[1..]),
         "build" => {
             let rt_path = resolve_rt();
             cmd_build(&args[1..], std_root.as_deref(), rt_path.as_deref())

@@ -50,6 +50,11 @@ pub struct CodegenOptions {
     pub c_sources: Vec<PathBuf>,
     pub freestanding: bool,
     pub shared: bool,
+    pub dm_abi: bool,
+    pub emit_dmh: Option<PathBuf>,
+    pub dm_meta_specs_hash: String,
+    pub dm_meta_capabilities: u64,
+    pub dm_meta_verified_all: bool,
     pub linker_script: Option<PathBuf>,
     pub source_file: Option<PathBuf>,
 }
@@ -83,6 +88,11 @@ impl CodegenOptions {
             c_sources: Vec::new(),
             freestanding: spec.is_bare_metal(),
             shared: false,
+            dm_abi: false,
+            emit_dmh: None,
+            dm_meta_specs_hash: String::new(),
+            dm_meta_capabilities: 0,
+            dm_meta_verified_all: false,
             linker_script: None,
             source_file: None,
         }
@@ -136,6 +146,7 @@ struct EmittedProgramIr {
     exported_syms: Vec<String>,
     root_fn_syms: HashSet<String>,
     sym_to_module: HashMap<String, String>,
+    dm_meta_module: Option<demantoid_ast::dm_meta::DmMetaModule>,
 }
 
 fn emit_llvm_ir_with_exports(
@@ -145,7 +156,7 @@ fn emit_llvm_ir_with_exports(
     let opt_cfg = opts.to_opt_config();
     let (opt_checked, analysis, stats) = demantoid_opt::optimize_program(checked, &opt_cfg);
     let mut cg = LlvmCodegen::new(&opt_checked, opts.clone(), analysis, stats);
-    let ir = cg.generate()?;
+    let ir = cg.generate(checked)?;
     let mut exported_syms: Vec<String> = cg.exported_fn_syms.into_iter().collect();
     exported_syms.sort();
     Ok(EmittedProgramIr {
@@ -154,6 +165,7 @@ fn emit_llvm_ir_with_exports(
         exported_syms,
         root_fn_syms: cg.root_fn_syms,
         sym_to_module: cg.sym_to_module,
+        dm_meta_module: cg.dm_meta_module,
     })
 }
 
@@ -177,6 +189,7 @@ pub fn compile_to_native_full(
         exported_syms,
         root_fn_syms,
         sym_to_module,
+        dm_meta_module,
     } = emit_llvm_ir_with_exports(checked, opts)?;
 
     let cfg_ctx = opts
@@ -191,6 +204,22 @@ pub fn compile_to_native_full(
     }
     collect_extern_link_libs(&checked.program.items, &cfg_ctx, &mut auto_libs);
 
+    let mut dmh_libs: Vec<PathBuf> = Vec::new();
+    for imp_path in checked.imported_paths.iter().flatten() {
+        if imp_path.extension().and_then(|e| e.to_str()) == Some("dmh") {
+            if let Ok(src) = std::fs::read_to_string(imp_path) {
+                let hdrs = demantoid_ast::dm_meta::parse_dmh_headers(&src);
+                if let Some(lib_name) = hdrs.get("lib") {
+                    let dir = imp_path.parent().unwrap_or_else(|| Path::new("."));
+                    let cand = dir.join(lib_name);
+                    if cand.is_file() && !dmh_libs.contains(&cand) {
+                        dmh_libs.push(cand);
+                    }
+                }
+            }
+        }
+    }
+
     let is_freestanding = checked.freestanding || opts.freestanding || opts.target_spec().is_bare_metal();
     let link_cfg = LinkConfig {
         runtime_c_path: runtime_c_path.to_path_buf(),
@@ -198,6 +227,7 @@ pub fn compile_to_native_full(
         link_libs: opts.link_libs.clone(),
         link_dirs: opts.link_dirs.clone(),
         auto_libs,
+        dmh_libs,
         freestanding: is_freestanding,
         shared: opts.shared,
         exported_syms,
@@ -208,6 +238,29 @@ pub fn compile_to_native_full(
     };
 
     pipeline::run_llvm_pipeline(&raw_ir, &opts.to_opt_config(), &link_cfg, emit, &mut stats)?;
+    if let (Some(dmh_path), Some(meta)) = (&opts.emit_dmh, &dm_meta_module) {
+        let bin_sha = std::fs::read(emit.output_path)
+            .ok()
+            .map(|bytes| demantoid_ast::dm_meta::sha256_hex(&bytes));
+        let lib_file_name = emit
+            .output_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("libdemantoid.so");
+        let dmh_src = meta.render_dmh(lib_file_name, bin_sha.as_deref());
+        if let Some(parent) = dmh_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(dmh_path, dmh_src).map_err(|e| {
+            vec![Diagnostic::new(
+                format!("failed to write .dmh header `{}`: {e}", dmh_path.display()),
+                Span::default(),
+            )
+            .with_code("C0009")]
+        })?;
+    }
     Ok(stats)
 }
 
@@ -347,6 +400,8 @@ pub(crate) struct LlvmCodegen {
     pub(crate) freestanding: bool,
     pub(crate) exported_fn_syms: HashSet<String>,
     pub(crate) c_abi_fn_syms: HashSet<String>,
+    pub(crate) dm_exported_syms: HashSet<String>,
+    pub(crate) dm_meta_module: Option<demantoid_ast::dm_meta::DmMetaModule>,
     pub(crate) entry_sym: Option<String>,
     pub(crate) panic_handler_sym: Option<String>,
     pub(crate) alloc_handler_sym: Option<String>,
@@ -546,6 +601,8 @@ impl LlvmCodegen {
             freestanding: is_freestanding,
             exported_fn_syms: HashSet::new(),
             c_abi_fn_syms: HashSet::new(),
+            dm_exported_syms: HashSet::new(),
+            dm_meta_module: None,
             entry_sym: None,
             panic_handler_sym: None,
             alloc_handler_sym: None,
@@ -649,7 +706,7 @@ impl LlvmCodegen {
         entry
     }
 
-    pub(crate) fn generate(&mut self) -> Result<String, Vec<Diagnostic>> {
+    pub(crate) fn generate(&mut self, orig_checked: &CheckedProgram) -> Result<String, Vec<Diagnostic>> {
         self.collect_metadata();
 
         // Emit functions & methods per module so module-local lookups & mangling stay isolated
@@ -781,6 +838,8 @@ impl LlvmCodegen {
         if !self.errors.is_empty() {
             return Err(self.errors.clone());
         }
+
+        self.dm_meta_module = self.emit_dm_meta_section(orig_checked);
 
         let spec = self.opts.target_spec();
         let mut full = String::new();

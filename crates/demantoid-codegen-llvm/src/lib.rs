@@ -5,6 +5,7 @@ pub mod incremental;
 pub mod pipeline;
 
 mod calls;
+mod dm_meta_emit;
 mod emit;
 mod expr;
 mod items;

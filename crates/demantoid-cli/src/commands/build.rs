@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use demantoid_ast::dm_meta::{
+    DM_CAP_ENV, DM_CAP_FFI, DM_CAP_FS, DM_CAP_GPU, DM_CAP_NET, DM_CAP_PROC, DM_CAP_UNSAFE,
+};
 use demantoid_codegen_llvm::pipeline;
 use demantoid_codegen_llvm::{compile_to_native_full, OptLevel, TargetOs, TargetSpec};
 use demantoid_typeck::load_and_check_with_cfg;
-use demantoid_verify::{verify_program, VerifyOptions};
+use demantoid_verify::{audit_program, verify_program, Capability, VerifyOptions};
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg, OptOverrides};
 use crate::cache::{
@@ -25,6 +28,8 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     let mut verified_gate = false;
     let mut freestanding_flag = false;
     let mut shared_flag = false;
+    let mut dm_abi_flag = false;
+    let mut emit_dmh: Option<PathBuf> = None;
     let mut linker_script: Option<PathBuf> = None;
     let mut opt_overrides = OptOverrides::default();
     let mut link_libs: Vec<String> = Vec::new();
@@ -95,6 +100,21 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             "--shared" => {
                 shared_flag = true;
                 i += 1;
+            }
+            "--dm-abi" => {
+                dm_abi_flag = true;
+                shared_flag = true;
+                i += 1;
+            }
+            "--emit-dmh" if i + 1 < args.len() => {
+                emit_dmh = Some(PathBuf::from(&args[i + 1]));
+                dm_abi_flag = true;
+                shared_flag = true;
+                i += 2;
+            }
+            "--emit-dmh" => {
+                eprintln!("error: option `--emit-dmh` requires a `.dmh` output path");
+                return ExitCode::FAILURE;
             }
             "--linker-script" | "-T" if i + 1 < args.len() => {
                 linker_script = Some(PathBuf::from(&args[i + 1]));
@@ -258,6 +278,8 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             && prelim_emit.emit_llvm_unopt.is_none()
             && prelim_emit.emit_bc.is_none()
             && prelim_emit.emit_asm.is_none()
+            && !dm_abi_flag
+            && emit_dmh.is_none()
             && prelim_pipe.pgo_mode == demantoid_codegen_llvm::pipeline::PgoMode::None
             && !prelim_pipe.rt_bitcode_lto;
         if can_fast_hit {
@@ -388,6 +410,39 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     );
     opts.freestanding = is_freestanding;
     opts.shared = is_shared;
+    opts.dm_abi = dm_abi_flag;
+    opts.emit_dmh = emit_dmh.or_else(|| {
+        if dm_abi_flag {
+            let stem = Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("module");
+            let dir = out_path.parent().unwrap_or_else(|| Path::new("."));
+            Some(dir.join(format!("{stem}.dmh")))
+        } else {
+            None
+        }
+    });
+    if dm_abi_flag || is_shared {
+        let audit_rep = audit_program(&checked);
+        opts.dm_meta_specs_hash = audit_rep.specs_hash;
+        opts.dm_meta_verified_all = verified_gate;
+        let mut cap_mask = 0u64;
+        for mc in &audit_rep.module_capabilities {
+            for cap in &mc.capabilities {
+                cap_mask |= match cap {
+                    Capability::Fs => DM_CAP_FS,
+                    Capability::Net => DM_CAP_NET,
+                    Capability::Process => DM_CAP_PROC,
+                    Capability::Env => DM_CAP_ENV,
+                    Capability::Ffi => DM_CAP_FFI,
+                    Capability::Unsafe => DM_CAP_UNSAFE,
+                    Capability::Gpu => DM_CAP_GPU,
+                };
+            }
+        }
+        opts.dm_meta_capabilities = cap_mask;
+    }
     opts.linker_script = linker_script;
     opts.source_file = Some(PathBuf::from(&path));
     let emit = opt_overrides.emit_targets(&out_path);
@@ -399,6 +454,8 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     // Level-1 whole-binary cache fast path for unchanged builds (when no IR/asm/PGO/report dump requested)
     let can_use_bin_cache = use_cache
         && !opts.emit_opt_report
+        && !opts.dm_abi
+        && opts.emit_dmh.is_none()
         && emit.emit_llvm.is_none()
         && emit.emit_llvm_unopt.is_none()
         && emit.emit_bc.is_none()

@@ -6,13 +6,13 @@ window.DEMANTOID_I18N = window.DEMANTOID_I18N || {};
 window.DEMANTOID_I18N.es = window.DEMANTOID_I18N.es || {};
 window.DEMANTOID_I18N.es.guide = {
   meta: {
-    version: "0.2.0",
+    version: "0.3.2",
     title: "Demantoid",
     tagline:
-      "Seguridad de memoria MVS en 5 capas sin GC ni <'a>, compilación nativa LLVM 23, verificación formal integrada y cómputo GPU agnóstico.",
+      "Seguridad de memoria MVS en 5 capas sin GC ni <'a>, compilación nativa LLVM 23, verificación formal integrada, librerías dinámicas DLLD y cómputo GPU agnóstico.",
     stats: [
-      { value: "34", label: "Capítulos (8 Bloques)" },
-      { value: "67", label: "Módulos std/" },
+      { value: "35", label: "Capítulos (8 Bloques)" },
+      { value: "69", label: "Módulos std/" },
       { value: "350+", label: "Teoremas nativos" },
       { value: "LLVM 23", label: "CPU + GPU (PTX/AMDGCN/SPIR-V)" }
     ]
@@ -53,10 +53,10 @@ window.DEMANTOID_I18N.es.guide = {
     },
     {
       cmd: "dm build",
-      usage: "dm build [archivo.dm] [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--contracts=always|debug|off] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>] [--color=auto|always|never]",
-      example: "dm build --verified -O3 --lto full --opt-report src/main.dm -o bin/app",
+      usage: "dm build [archivo.dm] [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--shared] [--dm-abi] [--emit-dmh <f.dmh>] [--contracts=always|debug|off] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>] [--color=auto|always|never]",
+      example: "dm build --shared --dm-abi --verified --emit-dmh vault.dmh -o libvault.so src/vault.dm",
       summary:
-        "Compila nativamente vía LLVM 23 (`-O2` por defecto, caché `.dm-cache/`, lee `demantoid.toml` opcional si se omite el archivo). Con `--verified` bloquea la compilación si falla alguna prueba e inyecta `@llvm.assume`, `range(...)` y `willreturn`.",
+        "Compila nativamente vía LLVM 23 (`-O2` por defecto, caché incremental `.dm-cache/`). Soporta `--shared --dm-abi --emit-dmh` para librerías dinámicas nativas DLLD y `--verified` para bloquear compilación si falla alguna prueba.",
       chapterSlug: "llvm-proof-optimization"
     },
     {
@@ -82,6 +82,14 @@ window.DEMANTOID_I18N.es.guide = {
       summary:
         "Audita la Trusted Computing Base (TCB): enumera cada `extern_spec` (`in_process` vs `sandboxed`, `allocator`), funciones `trusted def` y bloques `trusted(reason: ...)`, rechaza `pub def` no-`trusted` con `RawPtr` bajo `--strict-ffi` y sella `specs.lock` con SHA-256.",
       chapterSlug: "c-ffi-and-audit"
+    },
+    {
+      cmd: "dm inspect",
+      usage: "dm inspect <lib.so|dylib|dll> [--check-header <archivo.dmh>] [--json]",
+      example: "dm inspect libvault.so --check-header vault.dmh",
+      summary:
+        "Inspecciona estáticamente una Librería Dinámica Nativa de Demantoid (DLLD) sin ejecutar código: decodifica `DMMETA v1`, valida `abi_hash`/`specs_hash`/`no_alloc`/capacidades/modos MVS y coteja encabezados `.dmh`.",
+      chapterSlug: "dlld-dynamic-libraries"
     },
     {
       cmd: "dm test",

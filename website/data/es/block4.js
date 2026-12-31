@@ -837,12 +837,245 @@ window.DEMANTOID_BLOCK4_ES = [
   },
 
   // ===========================================================================
-  // CAPÍTULO 4.5: COMPILACIÓN CRUZADA (6 ARQUITECTURAS, WASM/WASI Y BARE-METAL)
+  // CAPÍTULO 4.5: LIBRERÍAS DINÁMICAS NATIVAS DE DEMANTOID (DLLD)
+  // ===========================================================================
+  {
+    slug: "dlld-dynamic-libraries",
+    part: "bloque-4",
+    number: "4.5",
+    title: "Librerías Dinámicas Nativas de Demantoid (DLLD)",
+    shortTitle: "Librerías Dinámicas (DLLD)",
+    level: "Avanzado",
+    readMinutes: 18,
+    cardSummary:
+      "Distribuye librerías `.so`, `.dylib` y `.dll` de código cerrado preservando propiedad MVS (`take`/`mut`/`borrow`), `linear view struct`, `no_alloc`, contratos `verified`, capacidades y `specs_hash` mediante `DMMETA v1`, encabezados `.dmh`, `dm inspect` y `std.os.dynlib`.",
+    summary:
+      "Las librerías compartidas C tradicionales aplanan el sistema de tipos a símbolos sin semántica. Las Librerías Dinámicas Nativas de Demantoid (DLLD) incrustan una sección binaria `DMMETA v1` en librerías nativas del SO (ELF, Mach-O, PE), generan encabezados `.dmh` sin cuerpo para compilar y verificar formalmente sin distribuir código fuente, y proveen `dm inspect` junto a `std.os.dynlib` para carga dinámica con políticas estrictas.",
+    badges: ["DLLD", "DMMETA v1", "Headers .dmh", "dm inspect", "std.os.dynlib", "Linux/macOS/Windows"],
+    sections: [
+      {
+        id: "dlld-what-and-why",
+        title: "¿Por qué DLLD? Preservar la semántica de Demantoid en binarios dinámicos",
+        blocks: [
+          {
+            type: "concept",
+            why: "Una librería compartida C normal (`--shared` con `#[export]`) sirve para ser llamada desde C, Python o Rust, pero pierde todo lo que hace seguro a Demantoid: modos de propiedad MVS (`borrow`, `mut`, `take`), linealidad de `linear view struct`, garantía `no_alloc`, contratos formales `requires`/`ensures`, bitmask de capacidades y hashes `specs.lock`.",
+            when: "Usa DLLD (`dm build --shared --dm-abi`) cuando necesites distribuir librerías Demantoid de código cerrado, cargar plugins nativos en caliente bajo políticas de seguridad, o permitir que los consumidores ejecuten `dm verify` y chequeos MVS/lineales contra un binario sin entregar el archivo `.dm` original.",
+            how: "Al compilar con `--dm-abi` (o `#[export_dm]`), LLVM incrusta un bloque binario `DMMETA v1` en una sección nativa del SO (`.demantoid.meta` en Linux/ELF, `__DATA,__dm_meta` en macOS/Mach-O, `.dmmeta` en Windows/PE), lo protege con `@llvm.used`, exporta el punto de entrada C-ABI portable `ptr @__dm_abi_descriptor(ptr %out_len)`, aísla los símbolos internos y genera un encabezado `.dmh` sellado con `abi_hash`, `specs_hash` y `binary_sha256`."
+          },
+          {
+            type: "table",
+            caption: "Librería compartida C (`--shared`) vs. Librería Dinámica Demantoid (`--shared --dm-abi`)",
+            headers: ["Capacidad", "C plana (`--shared`)", "DLLD (`--shared --dm-abi`)"],
+            rows: [
+              ["Invocable desde C / Python / Rust", "Sí (`#[export(\"nombre\")]`)", "Sí (C-ABI canónico `__dm_abi_*` o `#[export_dm(\"nombre\")]`)"],
+              ["Modos MVS (`borrow`/`mut`/`take`/`view`)", "Se pierden en el binario", "Incrustados en `DMMETA v1` + aplicados vía `.dmh` y `std.os.dynlib`"],
+              ["Linealidad (`linear view struct`)", "Imposible de validar", "Exigida en compilación vía `.dmh` + introspeccionable en runtime"],
+              ["`requires` / `ensures` y `dm verify`", "Requiere código fuente", "Verificado contra `.dmh` sin cuerpo ni fuente `.dm`"],
+              ["Política `no_alloc` y capacidades", "No se registra", "Auditada estáticamente (`dm inspect`) y al cargar (`DynLibPolicy`)"],
+              ["Detección de manipulación", "Ninguna", "`abi_hash` autoverificado + `specs_hash` + `binary_sha256`"]
+            ]
+          }
+        ]
+      },
+      {
+        id: "dlld-basic-example",
+        title: "Nivel 1 (Básico): Compilar e inspeccionar tu primera DLLD",
+        blocks: [
+          {
+            type: "p",
+            text: "Empecemos con una librería `no_alloc` sencilla de precios. Al compilar con `--shared --dm-abi`, toda función `pub` concreta del módulo raíz se exporta automáticamente con un símbolo C-ABI estable (o podés elegir un nombre explícito con `#[export_dm(\"nombre\")]`):"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "pricing.dm — Librería DLLD `no_alloc` verificada",
+            doctest: true,
+            code: "module Pricing\nno_alloc\n\npub verified total def apply_discount(cents: UInt64, pct: UInt64) -> res: UInt64\n  requires cents <= 1_000_000_000 && pct <= 100\n  ensures res <= cents\n  cents - (cents * pct) / 100\nend\n\n#[export_dm(\"pricing_tax_bps\")]\npub verified total def add_tax_bps(cents: UInt64, bps: UInt64) -> res: UInt64\n  requires cents <= 1_000_000_000 && bps <= 5_000\n  ensures res >= cents\n  cents + (cents * bps) / 10_000\nend",
+            caption: "Ambas funciones se demuestran matemáticamente al compilar (`--verified`) y sus contratos quedan registrados en `DMMETA v1`."
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Compilar a `.so` + `.dmh` y auditar estáticamente con `dm inspect`",
+            code: "# 1. Compilar la DLLD verificada + encabezado de interfaz .dmh\ndm build --shared --dm-abi --verified \\\n  --emit-dmh pricing.dmh -o libpricing.so pricing.dm\n\n# 2. Inspeccionar el binario estáticamente (sin ejecutar código) y validar el .dmh\ndm inspect libpricing.so --check-header pricing.dmh\n\n# 3. Salida JSON para pipelines de CI\ndm inspect libpricing.so --json",
+            caption: "`dm inspect` lee el binario de forma estática sin llamar a `dlopen` ni ejecutar constructores de la librería, por lo que es seguro incluso sobre binarios no confiables o compilados de forma cruzada."
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Emisión automática de `.dmh`",
+            text: "Si pasás `--dm-abi` sin `--emit-dmh`, `dm build` genera automáticamente `<directorio_salida>/<nombre>.dmh` junto al `.so`, `.dylib` o `.dll`."
+          }
+        ]
+      },
+      {
+        id: "dlld-closed-source-dmh",
+        title: "Nivel 2 (Intermedio): Consumo de código cerrado mediante encabezados `.dmh`",
+        blocks: [
+          {
+            type: "p",
+            text: "Veamos ahora un ejemplo que aprovecha garantías **imposibles de expresar en headers de C o C++**: un módulo `no_alloc` que exporta un `linear view struct` (`VaultToken`) que el consumidor *debe* consumir obligatoriamente mediante `take`, combinado con contratos formales `requires`/`ensures`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "vault.dm — Librería de código cerrado con `linear view struct`, `take` y `verified total`",
+            doctest: true,
+            code: "module Vault\nno_alloc\n\n#[repr(C)]\npub linear view struct VaultToken\n  amount: UInt64\n  nonce: UInt64\nend\n\npub verified total def mint_token(amount: UInt64, nonce: UInt64) -> res: VaultToken\n  requires amount > 0 && amount <= 1_000_000\n  ensures res.amount == amount\n  VaultToken.new(amount: amount, nonce: nonce)\nend\n\npub verified total def redeem_token(take tok: VaultToken) -> res: UInt64\n  ensures res == tok.amount\n  { amount, nonce } = tok\n  amount\nend\n\npub verified total def safe_add_fee(base: UInt64, bps: UInt64) -> res: UInt64\n  requires base <= 1_000_000_000 && bps <= 10_000\n  ensures res >= base\n  base + (base * bps) / 10_000\nend",
+            caption: "Compilado con `dm build --shared --dm-abi --verified --emit-dmh vault.dmh -o libvault.so vault.dm`."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "`vault.dmh` generado (se distribuye junto a `libvault.so`, sin código fuente `.dm`)",
+            code: "#!dmh abi=1 lib=libvault.so no_alloc=true verified_all=true target=x86_64-unknown-linux-gnu\n#!dmh abi_hash=<64-hex> specs_hash=<64-hex> binary_sha256=<64-hex>\nmodule Vault\nno_alloc\n\n#[repr(C)]\npub linear view struct VaultToken\n  amount: UInt64\n  nonce: UInt64\nend\n\n#[dm_sym(\"__dm_abi_Vault__mint_token\")]\npub verified total def mint_token(amount: UInt64, nonce: UInt64) -> res: VaultToken\n  requires ((amount > 0) && (amount <= 1_000_000))\n  ensures (res.amount == amount)\nend\n\n#[dm_sym(\"__dm_abi_Vault__redeem_token\")]\npub verified total def redeem_token(take tok: VaultToken) -> res: UInt64\n  ensures (res == tok.amount)\nend\n\n#[dm_sym(\"__dm_abi_Vault__safe_add_fee\")]\npub verified total def safe_add_fee(base: UInt64, bps: UInt64) -> res: UInt64\n  requires ((base <= 1_000_000_000) && (bps <= 10_000))\n  ensures (res >= base)\nend",
+            caption: "Las declaraciones `#[dm_sym(\"...\")]` no tienen cuerpo: solo exponen tipos, modos MVS, linealidad y contratos formales."
+          },
+          {
+            type: "p",
+            text: "Borrá `vault.dm` por completo y entregá únicamente `libvault.so` + `vault.dmh`. Cuando un cliente escribe `import vault`, `demantoid-typeck` resuelve automáticamente `vault.dmh`, `demantoid-verify` demuestra las postcondiciones del cliente usando los contratos del `.dmh`, y `dm build` / `dm run` enlazan `libvault.so` automáticamente con `-Wl,-rpath`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "client.dm — Verificado y compilado usando SOLO `vault.dmh` + `libvault.so`",
+            code: "module Client\nimport vault\n\npub verified total def verified_fee(amount: UInt64) -> res: UInt64\n  requires amount >= 100 && amount <= 10_000\n  ensures res >= amount\n  vault.safe_add_fee(amount, 250)\nend\n\ndef main\n  tok = vault.mint_token(1000, 42)\n  raw = vault.redeem_token(take tok) # Obligado a consumir el VaultToken lineal\n  total = verified_fee(raw)\n  puts(\"total=#{total}\")             # Imprime: total=1025\nend",
+            caption: "Si `client.dm` llama `vault.mint_token(0, 1)`, `dm verify` lo rechaza (`V0005`). Si olvida consumir `tok`, `dm check` lo rechaza (`M0042`) — todo sin tener el código fuente de la librería."
+          }
+        ]
+      },
+      {
+        id: "dlld-runtime-dynlib",
+        title: "Nivel 3 (Avanzado): Carga dinámica de plugins con políticas (`std.os.dynlib`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Cuando el `.so`/`.dylib`/`.dll` a cargar se decide recién en tiempo de ejecución (plugins DSP, reglas de riesgo, extensiones por cliente), usá `std.os.dynlib`. A diferencia de un `dlopen` crudo, `DynLib.open` **rechaza** cualquier librería sin `__dm_abi_descriptor` o sin un `DMMETA v1` válido, y `DynLib.open_with_policy` verifica `no_alloc`, `--verified`, límites de capacidades y el `specs_hash`/`abi_hash` exacto antes de devolver el handle:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "plugin_host.dm — Carga con política estricta, introspección MVS y `Ffi.call`",
+            code: "module PluginHost\nimport std.os.dynlib\nimport std.os.ffi\n\ndef run_verified_plugin(lib_path: StrView, pinned_specs_hash: StrView)\n  # 1. Exigir: no_alloc + --verified + 0 capacidades (CAP_NONE) + specs_hash exacto\n  policy = dynlib.DynLibPolicy.strict_pure(pinned_specs_hash)\n  lib = match dynlib.DynLib.open_with_policy(lib_path, policy)\n  when Ok(l)\n    l\n  when Err(msg)\n    puts(\"Plugin rechazado por política: #{msg}\")\n    return\n  end\n\n  puts(\"Cargado #{lib.module_name} (no_alloc=#{lib.no_alloc?}, caps=#{lib.capabilities})\")\n\n  # 2. Introspeccionar propiedad MVS y linealidad desde DMMETA v1 embebido\n  ridx = lib.find_symbol(\"redeem_token\") ?? -1\n  if ridx >= 0\n    mode = lib.symbol_param_mode(ridx.to_size, 0_u64)\n    is_lin = lib.symbol_param_linear?(ridx.to_size, 0_u64)\n    is_take = match mode\n    when dynlib.ParamMode::Take\n      true\n    when _\n      false\n    end\n    puts(\"redeem_token param[0]: take=#{is_take}, linear=#{is_lin}\")\n  end\n\n  # 3. Resolver el puntero del símbolo verificado e invocar con Ffi.call\n  fp = match lib.resolve_ptr(\"safe_add_fee\")\n  when Ok(p)\n    p\n  when Err(e)\n    puts(\"Error de símbolo: #{e}\")\n    return\n  end\n  total = trusted(reason: \"símbolo safe_add_fee validado por DMMETA con UInt64 en rango\") do\n    Ffi.call[UInt64](fp, 1000_u64, 250_u64)\n  end\n  puts(\"Resultado dinámico: #{total}\") # 1025\n  # `lib` se cierra automáticamente vía `impl Drop` al salir del ámbito\nend",
+            caption: "`DynLib` envuelve `dlopen`/`LoadLibraryA` con `impl Drop` RAII y rechaza `.so` C sin `DMMETA v1`, `specs_hash` adulterados o plugins con capacidades prohibidas."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Políticas de capacidades personalizadas",
+            text: "Usá `DynLibPolicy.new(require_no_alloc: false, require_verified: true, allowed_caps: dynlib.CAP_FS | dynlib.CAP_NET, expected_specs_hash: \"\", expected_abi_hash: \"\")` cuando un plugin necesite legítimamente acceso a disco o red."
+          }
+        ]
+      },
+      {
+        id: "dlld-binary-format-and-cross-os",
+        title: "Formato Binario (`DMMETA v1`) y Portabilidad (Linux, macOS y Windows)",
+        blocks: [
+          {
+            type: "p",
+            text: "DLLD funciona de manera idéntica en Linux (ELF), macOS (Mach-O) y Windows (PE/COFF). El punto de entrada usa `ptr @__dm_abi_descriptor(ptr %out_len)` en lugar de devolver un struct de 16 bytes por valor, evitando diferencias de convención `sret` entre System V AMD64 y Windows x64:"
+          },
+          {
+            type: "table",
+            caption: "Secciones LLVM, visibilidad de símbolos y cargadores del SO por plataforma",
+            headers: ["Plataforma", "Formato", "Sección LLVM", "Exportación de símbolos", "Cargador en runtime"],
+            rows: [
+              ["Linux / FreeBSD", "ELF (`.so`)", "`.demantoid.meta`", "`--version-script` + `-Wl,--exclude-libs,ALL`", "`dlopen` / `dlsym` / `dlclose`"],
+              ["macOS", "Mach-O (`.dylib`)", "`__DATA,__dm_meta`", "`-exported_symbols_list`", "`dlopen` / `dlsym` / `dlclose`"],
+              ["Windows", "PE/COFF (`.dll`)", "`.dmmeta`", "`dllexport` en descriptor y funciones exportadas", "`LoadLibraryA` / `GetProcAddress` / `FreeLibrary`"]
+            ]
+          },
+          {
+            type: "tabs",
+            title: "Comandos de compilación e inspección por sistema operativo",
+            tabs: [
+              {
+                label: "Linux (.so)",
+                lang: "bash",
+                code: "dm build --shared --dm-abi --verified --emit-dmh vault.dmh -o libvault.so vault.dm\ndm inspect libvault.so --check-header vault.dmh\nreadelf -S libvault.so | grep demantoid.meta"
+              },
+              {
+                label: "macOS (.dylib)",
+                lang: "bash",
+                code: "dm build --shared --dm-abi --verified --emit-dmh vault.dmh -o libvault.dylib vault.dm\ndm inspect libvault.dylib --check-header vault.dmh\notool -l libvault.dylib | grep __dm_meta"
+              },
+              {
+                label: "Windows (.dll)",
+                lang: "bash",
+                code: "dm build --shared --dm-abi --verified --target x86_64 --os windows --emit-dmh vault.dmh -o vault.dll vault.dm\ndm inspect vault.dll --check-header vault.dmh"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        id: "dlld-security-and-ci",
+        title: "Integridad de cadena de suministro, CI y buenas prácticas",
+        blocks: [
+          {
+            type: "p",
+            text: "Tratá cada par `.dmh` + `.so`/`.dylib`/`.dll` como artefactos acoplados criptográficamente en tus pipelines de CI:"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Flujo recomendado de publicación y verificación en CI",
+            code: "# CI del publicador: verificar contratos, auditar TCB, compilar DLLD y validar header\ndm verify --audit-specs src/vault.dm\ndm audit --strict-ffi --check-caps src/vault.dm\ndm build --shared --dm-abi --verified -O3 --emit-dmh dist/vault.dmh -o dist/libvault.so src/vault.dm\ndm inspect dist/libvault.so --check-header dist/vault.dmh\n\n# CI del consumidor: rechazar binarios adulterados antes de compilar\ndm inspect vendor/libvault.so --check-header vendor/vault.dmh\ndm verify src/app.dm"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Cuándo usar `#[export]` vs. `#[export_dm]`?",
+            text: "Usá `#[export(\"nombre_c\")]` para exponer una API C pura a Python, Go, Node.js o C/C++. Usá `--dm-abi` / `#[export_dm]` cuando los consumidores o hosts en Demantoid necesiten preservar MVS, `linear view struct`, `no_alloc`, capacidades y contratos verificados."
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "¿Por qué `@__dm_abi_descriptor` recibe `ptr %out_len` y retorna `ptr` en vez de devolver un struct `{ ptr, i64 }` por valor?",
+        options: [
+          "LLVM 23 no soporta structs como retorno",
+          "Porque Windows x64 devuelve structs >8 bytes vía `sret` oculto en `RCX` mientras System V AMD64 usa `RAX:RDX`; pasar `ptr %out_len` garantiza una ABI 100% idéntica en Linux, macOS y Windows",
+          "Para forzar la reserva del bloque en el heap",
+          "Porque `dlsym` no admite funciones con parámetros"
+        ],
+        answerIndex: 1,
+        explanation: "La firma `ptr @__dm_abi_descriptor(ptr %out_len)` asegura una convención C idéntica en System V AMD64, ARM64 AAPCS y Windows x64 sin desajustes de `sret`."
+      },
+      {
+        question: "¿Cómo audita `dm inspect libvault.so --check-header vault.dmh` una librería no confiable de forma segura?",
+        options: [
+          "Ejecuta `dlopen` y llama a todas las funciones exportadas",
+          "Escanea el archivo binario de forma estática buscando `DMMETA v1`, valida el autohash (`abi_hash`) y coteja `abi_hash`, `specs_hash`, `no_alloc`, `target` y `binary_sha256` contra `vault.dmh` sin ejecutar código",
+          "Descompila el binario nuevamente a `.dm`",
+          "Solo revisa la extensión del archivo"
+        ],
+        answerIndex: 1,
+        explanation: "`dm inspect` realiza una inspección binaria puramente estática: nunca ejecuta constructores de la librería ni `DllMain`."
+      },
+      {
+        question: "¿Qué ocurre si un host Demantoid invoca `DynLib.open_with_policy` sobre un `.so` C normal (sin `--dm-abi`) o una DLLD cuyo `specs_hash` no coincide?",
+        options: [
+          "Cae silenciosamente en modo C sin verificar",
+          "Provoca un panic y aborta el proceso",
+          "Cierra el handle del SO inmediatamente y devuelve `Err(...)` explicando la falta de `__dm_abi_descriptor` o la violación de `specs_hash`",
+          "Recompila el `.so` desde cero"
+        ],
+        answerIndex: 2,
+        explanation: "`std.os.dynlib` falla de forma segura (fail-closed): ante ausencia de `DMMETA v1` o violación de política, libera el handle y retorna `Err(String)`."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CAPÍTULO 4.6: COMPILACIÓN CRUZADA (6 ARQUITECTURAS, WASM/WASI Y BARE-METAL)
   // ===========================================================================
   {
     slug: "cross-compilation",
     part: "bloque-4",
-    number: "4.5",
+    number: "4.6",
     title: "Compilación Cruzada (6 Arquitecturas, WASM/WASI y Bare-Metal)",
     shortTitle: "Compilación Cruzada",
     level: "Avanzado",

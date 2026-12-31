@@ -351,10 +351,22 @@ impl Parser {
                         self.bump();
                         ItemKind::Factory(self.parse_factory(true)?)
                     }
-                    _ => ItemKind::Fn(self.parse_fn(false)?),
+                    _ => {
+                        if attrs.iter().any(|a| a.name == "dm_sym") {
+                            ItemKind::Fn(self.parse_fn_dm_sym()?)
+                        } else {
+                            ItemKind::Fn(self.parse_fn(false)?)
+                        }
+                    }
                 }
             }
-            _ if self.looks_like_fn_start() => ItemKind::Fn(self.parse_fn(false)?),
+            _ if self.looks_like_fn_start() => {
+                if attrs.iter().any(|a| a.name == "dm_sym") {
+                    ItemKind::Fn(self.parse_fn_dm_sym()?)
+                } else {
+                    ItemKind::Fn(self.parse_fn(false)?)
+                }
+            }
             TokenKind::Ident(kw)
                 if matches!(kw.as_str(), "fn" | "function")
                     && matches!(self.peek_at(1).kind, TokenKind::Ident(_)) =>

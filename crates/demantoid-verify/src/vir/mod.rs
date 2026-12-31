@@ -536,7 +536,10 @@ impl<'a> VirLowerer<'a> {
             let is_spec = f.modifiers.is_spec;
             let is_verifiable = (f.modifiers.is_verified || f.modifiers.is_total)
                 && f.modifiers.trusted_reason.is_none();
-            if (is_verifiable || is_spec) && f.body.is_some() {
+            let is_dmh = fn_source_files
+                .get(&entry.full_name)
+                .is_some_and(|p| p.extension().and_then(|e| e.to_str()) == Some("dmh"));
+            if (is_verifiable || is_spec) && (f.body.is_some() || is_dmh) {
                 self.verified_fns.insert(entry.full_name.clone());
             }
             let is_trusted_contracted = (f.modifiers.trusted_reason.is_some() || entry.is_extern_spec)

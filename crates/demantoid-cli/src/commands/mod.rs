@@ -7,6 +7,7 @@ pub(crate) mod doc;
 pub(crate) mod fix;
 pub(crate) mod fmt;
 pub(crate) mod init;
+pub(crate) mod inspect;
 pub(crate) mod parse;
 pub(crate) mod repl;
 pub(crate) mod run;

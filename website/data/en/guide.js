@@ -6,13 +6,13 @@ window.DEMANTOID_I18N = window.DEMANTOID_I18N || {};
 window.DEMANTOID_I18N.en = window.DEMANTOID_I18N.en || {};
 window.DEMANTOID_I18N.en.guide = {
   meta: {
-    version: "0.2.0",
+    version: "0.3.2",
     title: "Demantoid",
     tagline:
-      "Deterministic 5-layer MVS memory safety without GC or <'a>, native LLVM 23 compilation, built-in formal verification, and vendor-neutral GPU compute.",
+      "Deterministic 5-layer MVS memory safety without GC or <'a>, native LLVM 23 compilation, built-in formal verification, DLLD native dynamic libraries, and vendor-neutral GPU compute.",
     stats: [
-      { value: "34", label: "Deep Chapters (8 Blocks)" },
-      { value: "67", label: "std/ Modules" },
+      { value: "35", label: "Deep Chapters (8 Blocks)" },
+      { value: "69", label: "std/ Modules" },
       { value: "350+", label: "Native Theorems" },
       { value: "LLVM 23", label: "CPU + GPU (PTX/AMDGCN/SPIR-V)" }
     ]
@@ -53,10 +53,10 @@ window.DEMANTOID_I18N.en.guide = {
     },
     {
       cmd: "dm build",
-      usage: "dm build [file.dm] [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--contracts=always|debug|off] [--ffi-debug] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>]",
-      example: "dm build --verified --contracts=always -O3 --lto full --opt-report src/main.dm -o bin/app",
+      usage: "dm build [file.dm] [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--shared] [--dm-abi] [--emit-dmh <f.dmh>] [--contracts=always|debug|off] [--ffi-debug] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>]",
+      example: "dm build --shared --dm-abi --verified --emit-dmh vault.dmh -o libvault.so src/vault.dm",
       summary:
-        "Compiles natively via LLVM 23 (default `-O2`, 6 targets). Controls runtime contract checks via `--contracts=always|debug|off`, FFI allocator/leak tracing via `--ffi-debug`, and proof-guided `@llvm.assume` with `--verified`.",
+        "Compiles natively via LLVM 23 (default `-O2`, 6 targets) with incremental fragment caching. Supports `--shared --dm-abi --emit-dmh` for Demantoid Native Dynamic Libraries (DLLD), `--contracts=always|debug|off`, `--ffi-debug`, and proof-guided `@llvm.assume` with `--verified`.",
       chapterSlug: "llvm-proof-optimization"
     },
     {
@@ -82,6 +82,14 @@ window.DEMANTOID_I18N.en.guide = {
       summary:
         "Audits the Trusted Computing Base (TCB): classifies `extern_spec` symbols (in-process vs sandboxed, with allocator metadata), `trusted` functions/blocks, and SHA-256 `specs.lock` hashes (`--strict-ffi` rejects public non-`trusted` functions exposing `RawPtr`).",
       chapterSlug: "c-ffi-and-audit"
+    },
+    {
+      cmd: "dm inspect",
+      usage: "dm inspect <lib.so|dylib|dll> [--check-header <file.dmh>] [--json]",
+      example: "dm inspect libvault.so --check-header vault.dmh",
+      summary:
+        "Statically inspects a Demantoid Native Dynamic Library (DLLD) without executing code: decodes embedded `DMMETA v1`, validates `abi_hash`/`specs_hash`/`no_alloc`/capabilities/MVS modes, and cross-checks companion `.dmh` headers.",
+      chapterSlug: "dlld-dynamic-libraries"
     },
     {
       cmd: "dm test",

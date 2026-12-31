@@ -143,6 +143,7 @@ pub(crate) fn compute_artifact_key(input: &BuildKeyInput<'_>) -> Option<String> 
         u8::from(opts.auto_parallel),
         u8::from(opts.freestanding),
         u8::from(opts.shared),
+        u8::from(opts.dm_abi),
         u8::from(input.cfg_test),
         u8::from(input.cfg_bench),
     ]);

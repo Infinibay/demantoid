@@ -10,9 +10,23 @@ impl Parser {
         self.parse_fn_with_attrs(allow_abstract, Vec::new())
     }
 
+    pub(crate) fn parse_fn_dm_sym(&mut self) -> Result<FnDecl, ()> {
+        self.parse_fn_inner(false, true, Vec::new())
+    }
+
     pub(crate) fn parse_fn_with_attrs(
         &mut self,
         allow_abstract: bool,
+        attrs: Vec<Attribute>,
+    ) -> Result<FnDecl, ()> {
+        let is_dm_sym = attrs.iter().any(|a| a.name == "dm_sym");
+        self.parse_fn_inner(allow_abstract, is_dm_sym, attrs)
+    }
+
+    fn parse_fn_inner(
+        &mut self,
+        allow_abstract: bool,
+        allow_dm_sym_bodyless: bool,
         attrs: Vec<Attribute>,
     ) -> Result<FnDecl, ()> {
         let start = attrs
@@ -232,6 +246,22 @@ impl Parser {
 
         if allow_abstract && (self.looks_like_attributed_fn_start() || self.at_eof()) {
             let end = self.tokens[self.pos.saturating_sub(1)].span;
+            return Ok(FnDecl {
+                attrs,
+                modifiers,
+                name,
+                generics,
+                params,
+                ret,
+                extern_alias,
+                contracts,
+                body: None,
+                span: start.merge(end),
+            });
+        }
+
+        if allow_dm_sym_bodyless && matches!(self.peek_kind(), TokenKind::KwEnd) {
+            let end = self.bump().span;
             return Ok(FnDecl {
                 attrs,
                 modifiers,

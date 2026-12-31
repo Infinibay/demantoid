@@ -63,6 +63,7 @@ impl<'a> DfeCollector<'a> {
                         if matches!(
                             attr.name.as_str(),
                             "export"
+                                | "export_dm"
                                 | "extern_c"
                                 | "entry"
                                 | "interrupt"

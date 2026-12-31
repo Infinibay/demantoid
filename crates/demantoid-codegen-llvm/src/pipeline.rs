@@ -411,6 +411,7 @@ pub struct LinkConfig {
     pub link_libs: Vec<String>,
     pub link_dirs: Vec<String>,
     pub auto_libs: Vec<String>,
+    pub dmh_libs: Vec<PathBuf>,
     pub freestanding: bool,
     pub shared: bool,
     pub exported_syms: Vec<String>,
@@ -1957,6 +1958,17 @@ fn link_native_objects(
             link_cmd.arg(format!("-l{lib}"));
         }
     }
+    for dmh_lib in &link_cfg.dmh_libs {
+        link_cmd.arg(dmh_lib);
+        if spec.os != TargetOs::Windows {
+            if let Some(parent) = dmh_lib.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let abs_dir = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+                    link_cmd.arg(format!("-Wl,-rpath,{}", abs_dir.display()));
+                }
+            }
+        }
+    }
 
     if spec.os == TargetOs::Windows {
         link_cmd.args(["-lws2_32", "-lbcrypt", "-luserenv", "-lntdll"]);
@@ -1994,6 +2006,7 @@ mod tests {
             link_libs: Vec::new(),
             link_dirs: Vec::new(),
             auto_libs: Vec::new(),
+            dmh_libs: Vec::new(),
             freestanding: false,
             shared: false,
             exported_syms: Vec::new(),

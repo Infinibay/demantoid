@@ -361,28 +361,46 @@ impl LlvmCodegen {
                                 .find(|a| a.name == "export")
                                 .and_then(|a| a.args.iter().find(|arg| !arg.contains(':')))
                                 .cloned();
+                            let export_dm_attr =
+                                crate::dm_meta_emit::attr_export_dm_sym(&combined_attrs);
+                            let dm_sym_attr = crate::dm_meta_emit::attr_dm_sym(&combined_attrs);
+                            let is_dm_export = f.body.is_some()
+                                && (export_dm_attr.is_some()
+                                    || (!*is_imported
+                                        && self.opts.dm_abi
+                                        && f.modifiers.is_pub
+                                        && f.name != "main"));
                             let entry_attr = combined_attrs.iter().find(|a| a.name == "entry");
-                            let is_c_abi = combined_attrs
-                                .iter()
-                                .any(|a| matches!(a.name.as_str(), "export" | "extern_c"));
+                            let is_c_abi = is_dm_export
+                                || dm_sym_attr.is_some()
+                                || combined_attrs
+                                    .iter()
+                                    .any(|a| matches!(a.name.as_str(), "export" | "extern_c"));
                             let calling_conv =
                                 attr_calling_conv(&combined_attrs).unwrap_or(CallingConv::C);
-                            let is_kernel_hook = combined_attrs.iter().any(|a| {
-                                matches!(
-                                    a.name.as_str(),
-                                    "entry"
-                                        | "export"
-                                        | "interrupt"
-                                        | "naked"
-                                        | "panic_handler"
-                                        | "alloc"
-                                        | "free"
-                                        | "realloc"
-                                        | "oom_handler"
-                                )
-                            });
-                            let ov_name = if let Some(exp) = export_name {
+                            let is_kernel_hook = is_dm_export
+                                || combined_attrs.iter().any(|a| {
+                                    matches!(
+                                        a.name.as_str(),
+                                        "entry"
+                                            | "export"
+                                            | "interrupt"
+                                            | "naked"
+                                            | "panic_handler"
+                                            | "alloc"
+                                            | "free"
+                                            | "realloc"
+                                            | "oom_handler"
+                                    )
+                                });
+                            let ov_name = if let Some(dsym) = dm_sym_attr {
+                                Some(dsym)
+                            } else if let Some(exp) = export_name {
                                 Some(exp)
+                            } else if let Some(Some(exp_dm)) = export_dm_attr {
+                                Some(exp_dm)
+                            } else if is_dm_export {
+                                Some(crate::dm_meta_emit::canonical_dm_fn_sym(mod_name, &f.name))
                             } else if let Some(ea) = entry_attr {
                                 Some(
                                     ea.args
@@ -403,6 +421,9 @@ impl LlvmCodegen {
                                 self.build_fn_meta(f, None, ov_name.as_deref(), &HashMap::new());
                             meta.is_c_abi = is_c_abi;
                             meta.calling_conv = calling_conv;
+                            if is_dm_export {
+                                self.dm_exported_syms.insert(meta.llvm_name.clone());
+                            }
                             if item.attrs.iter().any(|a| a.name == "multiversion") {
                                 self.no_direct_reg_fns.insert(meta.llvm_name.clone());
                             }
@@ -490,8 +511,39 @@ impl LlvmCodegen {
                                     );
                                 }
                             } else {
-                                let meta =
-                                    self.build_fn_meta(m, Some(&target), None, &HashMap::new());
+                                let export_dm_attr =
+                                    crate::dm_meta_emit::attr_export_dm_sym(&m.attrs);
+                                let dm_sym_attr = crate::dm_meta_emit::attr_dm_sym(&m.attrs);
+                                let is_dm_export = m.body.is_some()
+                                    && im.trait_ty.is_none()
+                                    && (export_dm_attr.is_some()
+                                        || (!*is_imported && self.opts.dm_abi && m.modifiers.is_pub));
+                                let ov_name = if let Some(dsym) = dm_sym_attr.clone() {
+                                    Some(dsym)
+                                } else if let Some(Some(exp_dm)) = export_dm_attr {
+                                    Some(exp_dm)
+                                } else if is_dm_export {
+                                    Some(crate::dm_meta_emit::canonical_dm_method_sym(
+                                        mod_name, &target, &m.name,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let mut meta = self.build_fn_meta(
+                                    m,
+                                    Some(&target),
+                                    ov_name.as_deref(),
+                                    &HashMap::new(),
+                                );
+                                if is_dm_export || dm_sym_attr.is_some() {
+                                    meta.is_c_abi = true;
+                                    self.c_abi_fn_syms.insert(meta.llvm_name.clone());
+                                    self.no_direct_reg_fns.insert(meta.llvm_name.clone());
+                                }
+                                if is_dm_export {
+                                    self.exported_fn_syms.insert(meta.llvm_name.clone());
+                                    self.dm_exported_syms.insert(meta.llvm_name.clone());
+                                }
                                 for mn in m_names {
                                     self.method_metas
                                         .insert((target.clone(), mn), meta.clone());

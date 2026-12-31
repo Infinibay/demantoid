@@ -301,6 +301,18 @@ fn find_package_root(base_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn resolve_dm_or_dmh(mut path: PathBuf) -> Option<PathBuf> {
+    path.set_extension("dm");
+    if path.exists() {
+        return Some(path);
+    }
+    path.set_extension("dmh");
+    if path.exists() {
+        return Some(path);
+    }
+    None
+}
+
 pub fn resolve_import_path(
     segments: &[String],
     base_dir: &Path,
@@ -320,26 +332,23 @@ pub fn resolve_import_path(
     for seg in segments {
         rel.push(seg);
     }
-    rel.set_extension("dm");
-    if rel.exists() {
-        return Some(rel);
+    if let Some(found) = resolve_dm_or_dmh(rel) {
+        return Some(found);
     }
     if let Some(pkg_root) = find_package_root(base_dir) {
         let mut from_root = pkg_root.clone();
         for seg in segments {
             from_root.push(seg);
         }
-        from_root.set_extension("dm");
-        if from_root.exists() {
-            return Some(from_root);
+        if let Some(found) = resolve_dm_or_dmh(from_root) {
+            return Some(found);
         }
         let mut from_src = pkg_root.join("src");
         for seg in segments {
             from_src.push(seg);
         }
-        from_src.set_extension("dm");
-        if from_src.exists() {
-            return Some(from_src);
+        if let Some(found) = resolve_dm_or_dmh(from_src) {
+            return Some(found);
         }
         // Resolve package dependencies declared in `demantoid.toml` or pinned in `demantoid.lock`
         if let Some(dep_name) = segments.first() {
@@ -373,9 +382,8 @@ fn resolve_inside_dep(dep_root: &Path, dep_name: &str, rest: &[String]) -> Optio
         for seg in rest {
             p.push(seg);
         }
-        p.set_extension("dm");
-        if p.is_file() {
-            return Some(p);
+        if let Some(found) = resolve_dm_or_dmh(p) {
+            return Some(found);
         }
     }
     None

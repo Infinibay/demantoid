@@ -2778,6 +2778,39 @@ window.DEMANTOID_I18N.es.stdlib = {
       "snippet": "import std.os.ffi\n\n# Reserva un búfer `:libc` con limpieza RAII y acceso verificado dentro de `trusted`\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  match CAllocBuf.alloc(total)\n    when None then 0_u64\n    when Some(buf) then\n      assert !ffi.dme_owns_ptr?(buf.as_ptr)\n      trusted(reason: \"offsets 0..4 and 8..16 are verified in bounds of live CAllocBuf\") do\n        ffi.memset!(buf.as_ptr, 0_u8, total)\n        if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n          ffi.write_u32!(buf.as_ptr, 0_u64, 0xCAFE_BABE_u32)\n          ffi.write_u64!(buf.as_ptr, 8_u64, 987_654_321_u64)\n        end\n        ffi.read_u64(buf.as_ptr, 8_u64)\n      end\n  end\nend"
     },
     {
+      "name": "std.os.dynlib",
+      "domain": "os",
+      "sourceFile": "std/os/dynlib.dm",
+      "noAlloc": false,
+      "verified": true,
+      "shortDesc": "Cargador en runtime con políticas para Librerías Dinámicas Nativas de Demantoid (DLLD) e introspección DMMETA v1.",
+      "summary": "Abre librerías `.so`, `.dylib` y `.dll` compiladas con `--shared --dm-abi`, decodifica su sección embebida `DMMETA v1`, aplica `DynLibPolicy` (`no_alloc`, `--verified`, capacidades, `specs_hash`, `abi_hash`), introspecciona modos MVS (`Borrow`/`Mut`/`Take`/`View`) y banderas `linear`, y resuelve punteros validados para `Ffi.call`.",
+      "why": "Invocar `dlopen`/`LoadLibraryA` directamente omite las garantías de propiedad, linealidad, `no_alloc`, capacidades y verificación formal de Demantoid. `std.os.dynlib` falla de forma segura (fail-closed): rechaza librerías C sin `DMMETA v1` y exige políticas antes de exponer cualquier símbolo.",
+      "when": "Importa `std.os.dynlib` al construir hosts de plugins nativos, módulos DSP/riesgo recargables o extensiones dinámicas de código cerrado que deban cumplir políticas estrictas de `no_alloc`, capacidades o `specs_hash`.",
+      "how": "Envuelve la carga dinámica multiplataforma (`dlopen`/`dlsym`/`dlclose` en Unix y `LoadLibraryA`/`GetProcAddress`/`FreeLibrary` en Windows) en `demantoid-rt` tras un handle RAII `DynLib` (`impl Drop`). Invoca `@__dm_abi_descriptor(ptr %out_len)`, decodifica `DMMETA v1` con comprobación de límites y expone `param_mode_from_u8` (`verified total def`) junto a introspección y validación de políticas.",
+      "types": [
+        "DynLib",
+        "DynLibPolicy",
+        "ParamMode"
+      ],
+      "keySymbols": {
+        "DynLib.open": "Abre una DLLD y decodifica `DMMETA v1`; rechaza librerías C planas sin `__dm_abi_descriptor`.",
+        "DynLib.open_with_policy": "Abre una DLLD y valida `DynLibPolicy` (`no_alloc`, `--verified`, `allowed_caps`, `expected_specs_hash`, `expected_abi_hash`).",
+        "DynLibPolicy.strict_pure": "Construye una política estricta que exige `no_alloc`, `--verified`, `CAP_NONE` y un `specs_hash` exacto.",
+        "DynLib.symbol_param_mode": "Devuelve `ParamMode::Borrow | Mut | Take | View` para un parámetro desde `DMMETA v1`.",
+        "DynLib.symbol_param_linear?": "Devuelve `true` si el parámetro corresponde a un `linear view struct`.",
+        "DynLib.resolve_ptr": "Resuelve un puntero de símbolo exportado y validado listo para `Ffi.call[Ret](fp, ...)`."
+      },
+      "examples": [
+        {
+          "title": "Cargar un plugin DLLD puro y verificado con `DynLibPolicy.strict_pure`",
+          "caption": "Valida `no_alloc`, `--verified`, cero capacidades y `specs_hash` exacto, y luego resuelve e invoca `safe_add_fee` dinámicamente.",
+          "code": "import std.os.dynlib\nimport std.os.ffi\n\ndef load_and_call(path: StrView, specs_hash: StrView) -> UInt64\n  pol = dynlib.DynLibPolicy.strict_pure(specs_hash)\n  lib = match dynlib.DynLib.open_with_policy(path, pol)\n    when Ok(l) then l\n    when Err(_) then return 0_u64\n  end\n  fp = match lib.resolve_ptr(\"safe_add_fee\")\n    when Ok(p) then p\n    when Err(_) then return 0_u64\n  end\n  trusted(reason: \"invocar símbolo safe_add_fee validado por DMMETA\") do\n    Ffi.call[UInt64](fp, 1000_u64, 250_u64)\n  end\nend"
+        }
+      ],
+      "snippet": "import std.os.dynlib\nimport std.os.ffi\n\ndef load_and_call(path: StrView, specs_hash: StrView) -> UInt64\n  pol = dynlib.DynLibPolicy.strict_pure(specs_hash)\n  lib = match dynlib.DynLib.open_with_policy(path, pol)\n    when Ok(l) then l\n    when Err(_) then return 0_u64\n  end\n  fp = match lib.resolve_ptr(\"safe_add_fee\")\n    when Ok(p) then p\n    when Err(_) then return 0_u64\n  end\n  trusted(reason: \"invocar símbolo safe_add_fee validado por DMMETA\") do\n    Ffi.call[UInt64](fp, 1000_u64, 250_u64)\n  end\nend"
+    },
+    {
       "name": "std.sync.atomic",
       "domain": "sync",
       "sourceFile": "std/sync/atomic.dm",

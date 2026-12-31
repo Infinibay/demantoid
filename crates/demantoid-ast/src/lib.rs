@@ -1,5 +1,6 @@
 pub mod cfg;
 pub mod derive;
+pub mod dm_meta;
 pub use cfg::{
     attrs_active, filter_cfg, filter_cfg_owned, host_arch_str, normalize_arch, CfgContext,
     CfgPredicate, TargetOs,

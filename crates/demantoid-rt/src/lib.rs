@@ -15,6 +15,7 @@ pub mod alloc;
 pub mod array;
 pub mod cpu;
 pub mod crypto;
+pub mod dynlib;
 pub mod fd_table;
 pub mod ffi;
 pub mod fs;

@@ -47,7 +47,6 @@ impl LlvmCodegen {
                     && !Self::fn_has_yield(f)
                     && !self.fn_has_trait_param(f)
                     && f.generics.is_empty()
-                    && f.body.is_some()
                 {
                     let combined_attrs: Vec<Attribute> = item
                         .attrs
@@ -55,12 +54,30 @@ impl LlvmCodegen {
                         .chain(f.attrs.iter())
                         .cloned()
                         .collect();
+                    if f.body.is_none() {
+                        if let Some(dsym) = crate::dm_meta_emit::attr_dm_sym(&combined_attrs) {
+                            let mut meta = self.build_fn_meta(f, None, Some(&dsym), &HashMap::new());
+                            meta.is_c_abi = true;
+                            self.emit_dm_sym_declare(&meta);
+                        }
+                        return Ok(());
+                    }
+                    let export_dm_attr = crate::dm_meta_emit::attr_export_dm_sym(&combined_attrs);
+                    let is_dm_export = export_dm_attr.is_some()
+                        || (!is_imported
+                            && self.opts.dm_abi
+                            && f.modifiers.is_pub
+                            && f.name != "main");
                     let ov = if let Some(exp) = combined_attrs
                         .iter()
                         .find(|a| a.name == "export")
                         .and_then(|a| a.args.iter().find(|arg| !arg.contains(':')))
                     {
                         Some(exp.clone())
+                    } else if let Some(Some(exp_dm)) = export_dm_attr {
+                        Some(exp_dm)
+                    } else if is_dm_export {
+                        Some(crate::dm_meta_emit::canonical_dm_fn_sym(mod_name, &f.name))
                     } else if let Some(ea) = combined_attrs.iter().find(|a| a.name == "entry") {
                         Some(
                             ea.args
@@ -101,10 +118,29 @@ impl LlvmCodegen {
                     return Ok(());
                 }
                 for m in &im.methods {
-                    if !m.modifiers.is_spec && m.body.is_some() && !Self::fn_has_yield(m) {
-                        let sym = format!("dm_{target}__{}", sanitize_sym(&m.name));
+                    if !m.modifiers.is_spec && !Self::fn_has_yield(m) {
+                        if m.body.is_none() {
+                            if let Some(dsym) = crate::dm_meta_emit::attr_dm_sym(&m.attrs) {
+                                let mut meta = self.build_fn_meta(
+                                    m,
+                                    Some(&target),
+                                    Some(&dsym),
+                                    &HashMap::new(),
+                                );
+                                meta.is_c_abi = true;
+                                self.emit_dm_sym_declare(&meta);
+                            }
+                            continue;
+                        }
+                        let ov = self
+                            .method_metas
+                            .get(&(target.clone(), m.name.clone()))
+                            .map(|meta| meta.llvm_name.clone());
+                        let sym = ov
+                            .clone()
+                            .unwrap_or_else(|| format!("dm_{target}__{}", sanitize_sym(&m.name)));
                         if self.monomorphized.insert(sym) {
-                            self.emit_fn_decl(m, Some(&target), None, &HashMap::new())?;
+                            self.emit_fn_decl(m, Some(&target), ov.as_deref(), &HashMap::new())?;
                         }
                     }
                 }
@@ -1068,7 +1104,9 @@ impl LlvmCodegen {
             .map(|s| format!("section \"{s}\" "))
             .unwrap_or_default();
 
-        let linkage = if !is_exported_sym && opt_enabled && self.fn_metas.contains_key("main") {
+        let linkage = if is_exported_sym && self.opts.shared && self.opts.target_os == TargetOs::Windows {
+            "dllexport "
+        } else if !is_exported_sym && opt_enabled && self.fn_metas.contains_key("main") {
             "internal "
         } else {
             ""
